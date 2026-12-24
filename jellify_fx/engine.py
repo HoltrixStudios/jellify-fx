@@ -8,10 +8,13 @@ import time
 import numpy as np
 import bpy
 from mathutils.bvhtree import BVHTree
-from . import lean, nodes, solver
+from . import lean, nodes, skin, solver
 
 TYPES = {"MESH", "CURVE", "SURFACE", "FONT"}
 RIGS = {"ARMATURE", "HOOK", "LATTICE", "MESH_DEFORM", "SURFACE_DEFORM", "CURVE"}
+# these move the points but not Blender's undeformed coordinates, so for the textures the place before them is kept. Not with modifiers that want to come first
+SHAPERS = {"SIMPLE_DEFORM", "DISPLACE", "CAST", "SMOOTH", "CORRECTIVE_SMOOTH", "LAPLACIANSMOOTH", "LAPLACIANDEFORM", "WARP", "WAVE", "SHRINKWRAP"}
+FIRST = {"MULTIRES", "SOFT_BODY", "CLOTH", "COLLISION", "PARTICLE_SYSTEM"}
 VIEW, RENDER = 120000, 1500000  # most triangles after splitting: per part in the viewport, per jelly in the render
 NONE = -1e9                 # "no floor" value in the stored frames
 LIVE = ("mode", "feel", "softness", "wobble", "settle", "stretch", "keep", "group", "floor_on", "floor",
@@ -539,7 +542,7 @@ class Bake:
                 g = grab(o, dg, nodes.ATTR)
                 if g is None or len(g["co"]) == 0:
                     g = {"co": np.zeros((0, 3)), "tri": np.zeros((0, 3), int), "edge": np.zeros((0, 2), int), "rest": None, "faces": 0, "own_normals": True}
-                g["bends"] = g["rest"] is not None and ours(o, nodes.REST) is not None
+                g["bends"] = g["rest"] is not None and ours(o, nodes.REST) is not None and any(x.type in RIGS for x in o.modifiers)
                 g["home"] = g["rest"] if g["bends"] else g["co"]
                 parts.append(g)
             self.parts = parts
@@ -1062,6 +1065,7 @@ class Bake:
                       **self._keep(o, k, shapes.get(k)))
         nodes.sweep(gone)
         ob["recipe"] = self.text
+        skin.sync()
 
     def _shapes(self, who):
         """The unbent shape of every leaning part, as in the viewport and as in the render: meshes, and points for every frame if it changes."""

@@ -8,8 +8,9 @@ import bpy
 
 TAG = "jellify_fx"
 MOVE, REST = "Jellify FX", "Jellify FX Rest"
-VERSION = 2
+VERSION = 3
 ATTR = "jellify_fx_rest"
+SKIN, ON, SHIFT = "jellify_fx_skin", "jellify_fx_on", "jellify_fx_shift"      # read by the materials, see skin.py
 
 INPUTS = (
     ("Cache", "Object", None), ("Anchor", "Object", None),
@@ -19,7 +20,7 @@ INPUTS = (
     ("Axis X", "Vector", (1, 0, 0)), ("Axis Y", "Vector", (0, 1, 0)), ("Axis Z", "Vector", (0, 0, 1)), ("Axis O", "Vector", (0, 0, 0)),
     ("Detail", "Int", 0), ("Detail Render", "Int", 0), ("Posed", "Bool", False), ("Rest Kept", "Bool", False),
     ("Shape", "Object", None), ("Shape Render", "Object", None), ("Steps", "Object", None), ("Steps Render", "Object", None),
-    ("Kept", "Int", 0), ("Carried", "Bool", False),
+    ("Kept", "Int", 0), ("Carried", "Bool", False), ("Skin Scale", "Vector", (0, 0, 0)),
 )
 STORED = ("Cache", "Shape", "Shape Render", "Steps", "Steps Render")
 
@@ -205,33 +206,37 @@ def move_group():
     att = N.add("GeometryNodeInputNamedAttribute", data_type="FLOAT_VECTOR")
     att.inputs["Name"].default_value = ATTR
     posed = N.plug(N.add("FunctionNodeBooleanMath", operation="AND"), I["Posed"], att.outputs["Exists"])
-    px, py, pz = N.split(N.switch("VECTOR", posed, position, att.outputs[0]))
-
     def turned(x, y, z):                        # into the axes of the cage
         return N.v("ADD", N.v("ADD", N.v("SCALE", I["Axis X"], x), N.v("SCALE", I["Axis Y"], y)), N.v("SCALE", I["Axis Z"], z))
 
-    q = N.v("ADD", N.v("ADD", N.v("SCALE", I["Axis X"], px), N.v("SCALE", I["Axis Y"], py)), N.v("ADD", N.v("SCALE", I["Axis Z"], pz), I["Axis O"]))
-    u = N.split(N.v("DIVIDE", N.v("SUBTRACT", q, I["Origin"]), I["Cell"]))
-    base, wts, slopes = [], [], []
-    for a, size in zip(u, (I["Nodes X"], I["Nodes Y"], I["Nodes Z"])):
-        b = N.m("MAXIMUM", N.m("MINIMUM", N.m("FLOOR", N.m("ADD", a, 0.5)), N.m("SUBTRACT", size, 2.0)), 1.0)
-        f = N.m("MAXIMUM", N.m("MINIMUM", N.m("SUBTRACT", a, b), 0.5), -0.5)
-        lo, hi = N.m("SUBTRACT", 0.5, f), N.m("ADD", 0.5, f)
-        base.append(toint(b))
-        wts.append((N.m("MULTIPLY", N.m("MULTIPLY", lo, lo), 0.5), N.m("SUBTRACT", 0.75, N.m("MULTIPLY", f, f)), N.m("MULTIPLY", N.m("MULTIPLY", hi, hi), 0.5)))
-        slopes.append((N.m("SUBTRACT", f, 0.5), N.m("MULTIPLY", f, -2.0), hi))
-    plus = lambda a, b: b if a is None else N.v("ADD", a, b)
-    total = along_x = along_y = along_z = None      # the shift, and how it changes along the three axes of the cage
-    for i in range(3):
-        sx, sy_, sz_, bx = None, None, None, N.i("MULTIPLY", N.i("ADD", base[0], i - 1), I["Nodes Y"])
-        for j in range(3):
-            v, dv, by = None, None, N.i("MULTIPLY", N.i("ADD", bx, N.i("ADD", base[1], j - 1)), I["Nodes Z"])
-            for k in range(3):
-                c = sample(cage, N.i("ADD", by, N.i("ADD", base[2], k - 1)))
-                v, dv = plus(v, N.v("SCALE", c, wts[2][k])), plus(dv, N.v("SCALE", c, slopes[2][k]))
-            sx, sy_, sz_ = plus(sx, N.v("SCALE", v, wts[1][j])), plus(sy_, N.v("SCALE", v, slopes[1][j])), plus(sz_, N.v("SCALE", dv, wts[1][j]))
-        total, along_x = plus(total, N.v("SCALE", sx, wts[0][i])), plus(along_x, N.v("SCALE", sx, slopes[0][i]))
-        along_y, along_z = plus(along_y, N.v("SCALE", sy_, wts[0][i])), plus(along_z, N.v("SCALE", sz_, wts[0][i]))
+    def shift(at):
+        """How far the jelly moves what is at this place, and how that changes along the three axes of the cage."""
+        px, py, pz = N.split(at)
+        q = N.v("ADD", N.v("ADD", N.v("SCALE", I["Axis X"], px), N.v("SCALE", I["Axis Y"], py)), N.v("ADD", N.v("SCALE", I["Axis Z"], pz), I["Axis O"]))
+        u = N.split(N.v("DIVIDE", N.v("SUBTRACT", q, I["Origin"]), I["Cell"]))
+        base, wts, slopes = [], [], []
+        for a, size in zip(u, (I["Nodes X"], I["Nodes Y"], I["Nodes Z"])):
+            b = N.m("MAXIMUM", N.m("MINIMUM", N.m("FLOOR", N.m("ADD", a, 0.5)), N.m("SUBTRACT", size, 2.0)), 1.0)
+            f = N.m("MAXIMUM", N.m("MINIMUM", N.m("SUBTRACT", a, b), 0.5), -0.5)
+            lo, hi = N.m("SUBTRACT", 0.5, f), N.m("ADD", 0.5, f)
+            base.append(toint(b))
+            wts.append((N.m("MULTIPLY", N.m("MULTIPLY", lo, lo), 0.5), N.m("SUBTRACT", 0.75, N.m("MULTIPLY", f, f)), N.m("MULTIPLY", N.m("MULTIPLY", hi, hi), 0.5)))
+            slopes.append((N.m("SUBTRACT", f, 0.5), N.m("MULTIPLY", f, -2.0), hi))
+        plus = lambda a, b: b if a is None else N.v("ADD", a, b)
+        total = along_x = along_y = along_z = None
+        for i in range(3):
+            sx, sy_, sz_, bx = None, None, None, N.i("MULTIPLY", N.i("ADD", base[0], i - 1), I["Nodes Y"])
+            for j in range(3):
+                v, dv, by = None, None, N.i("MULTIPLY", N.i("ADD", bx, N.i("ADD", base[1], j - 1)), I["Nodes Z"])
+                for k in range(3):
+                    c = sample(cage, N.i("ADD", by, N.i("ADD", base[2], k - 1)))
+                    v, dv = plus(v, N.v("SCALE", c, wts[2][k])), plus(dv, N.v("SCALE", c, slopes[2][k]))
+                sx, sy_, sz_ = plus(sx, N.v("SCALE", v, wts[1][j])), plus(sy_, N.v("SCALE", v, slopes[1][j])), plus(sz_, N.v("SCALE", dv, wts[1][j]))
+            total, along_x = plus(total, N.v("SCALE", sx, wts[0][i])), plus(along_x, N.v("SCALE", sx, slopes[0][i]))
+            along_y, along_z = plus(along_y, N.v("SCALE", sy_, wts[0][i])), plus(along_z, N.v("SCALE", sz_, wts[0][i]))
+        return total, along_x, along_y, along_z
+
+    total, along_x, along_y, along_z = shift(N.switch("VECTOR", posed, position, att.outputs[0]))
 
     # from the anchor's space into this object's
     anchor = N.add("GeometryNodeObjectInfo", transform_space="RELATIVE")
@@ -243,32 +248,47 @@ def move_group():
         L(anchor.outputs["Transform"], turn.inputs["Transform"])
         return turn.outputs[0]
 
-    # carried: another part decides where it is, and that one is bent already. So its place is taken from the anchor
-    there = N.add("FunctionNodeTransformPoint")
-    L(N.v("ADD", N.v("ADD", turned(*N.split(position)), I["Axis O"]), total), there.inputs["Vector"])
-    L(anchor.outputs["Transform"], there.inputs["Transform"])
-    moved = N.switch("VECTOR", I["Carried"], N.v("ADD", position, own(total)), there.outputs[0])
-
-    # nothing dips under the floor
     me = N.add("GeometryNodeObjectInfo", transform_space="ORIGINAL")
     L(N.add("GeometryNodeSelfObject").outputs[0], me.inputs["Object"])
-    tw = N.add("FunctionNodeTransformPoint")
-    L(moved, tw.inputs["Vector"])
-    L(me.outputs["Transform"], tw.inputs["Transform"])
-    wx, wy, wz = N.split(tw.outputs[0])
     floor = N.split(sample(cage, N.i("SUBTRACT", count, 1)))[2]
     inv = N.add("FunctionNodeInvertMatrix")
     L(me.outputs["Transform"], inv.inputs[0])
-    tb = N.add("FunctionNodeTransformPoint")
-    L(N.join(wx, wy, floor), tb.inputs["Vector"])
-    L(inv.outputs[0], tb.inputs["Transform"])
-    under = N.plug(N.add("FunctionNodeCompare", data_type="FLOAT", operation="LESS_THAN"), wz, floor)
-    under = N.plug(N.add("FunctionNodeBooleanMath", operation="AND"), under, inv.outputs["Invertible"])
+
+    def moved_to(at, total):
+        """Where the jelly puts what is at this place."""
+        # carried: another part decides where it is, and that one is bent already. So its place is taken from the anchor
+        there = N.add("FunctionNodeTransformPoint")
+        L(N.v("ADD", N.v("ADD", turned(*N.split(at)), I["Axis O"]), total), there.inputs["Vector"])
+        L(anchor.outputs["Transform"], there.inputs["Transform"])
+        moved = N.switch("VECTOR", I["Carried"], N.v("ADD", at, own(total)), there.outputs[0])
+        # nothing dips under the floor
+        tw = N.add("FunctionNodeTransformPoint")
+        L(moved, tw.inputs["Vector"])
+        L(me.outputs["Transform"], tw.inputs["Transform"])
+        wx, wy, wz = N.split(tw.outputs[0])
+        tb = N.add("FunctionNodeTransformPoint")
+        L(N.join(wx, wy, floor), tb.inputs["Vector"])
+        L(inv.outputs[0], tb.inputs["Transform"])
+        under = N.plug(N.add("FunctionNodeCompare", data_type="FLOAT", operation="LESS_THAN"), wz, floor)
+        under = N.plug(N.add("FunctionNodeBooleanMath", operation="AND"), under, inv.outputs["Invertible"])
+        return N.switch("VECTOR", under, moved, tb.outputs[0])
+
     shaded = N.plug(N.add("FunctionNodeBooleanMath", operation="AND"), more, N.plug(N.add("FunctionNodeBooleanMath", operation="NIMPLY"), baked, I["Posed"]))
     ready, along_x, along_y, along_z = capture(geo, "POINT", along_x, along_y, along_z)
+    ready, was, place = capture(N.switch("GEOMETRY", shaded, geo, ready), "POINT", position, moved_to(position, total))
     out = N.add("GeometryNodeSetPosition")
-    L(N.switch("GEOMETRY", shaded, geo, ready), out.inputs["Geometry"])
-    L(N.switch("VECTOR", under, moved, tb.outputs[0]), out.inputs["Position"])
+    L(ready, out.inputs["Geometry"])
+    L(place, out.inputs["Position"])
+
+    def store(geometry, name, kind, value):     # for the textures, see skin.py
+        return N.plug(N.add("GeometryNodeStoreNamedAttribute", data_type=kind, domain="POINT"), geometry, None, name, value)
+
+    # Blender sends its undeformed coordinates through here as well. A rig does not touch those, so there it counts what happens to the place before the rig
+    skin = store(store(out.outputs[0], SKIN, "FLOAT_VECTOR", was), ON, "FLOAT", 1.0)
+    before = att.outputs[0]
+    rigged = N.plug(N.add("FunctionNodeBooleanMath", operation="NIMPLY"), I["Rest Kept"], kept)
+    skin = N.switch("GEOMETRY", rigged, *(store(skin, SHIFT, "FLOAT_VECTOR", N.v("MULTIPLY", N.v("SUBTRACT", a, b), I["Skin Scale"]))
+                                          for a, b in ((place, was), (moved_to(before, shift(before)[0]), before))))
 
     # split pieces of a round wall are flat: the shading from before the split comes back, bent the way the jelly bends there
     look = N.v("NORMALIZE", shading)
@@ -284,9 +304,9 @@ def move_group():
         return N.switch("VECTOR", I["Carried"], N.v("ADD", t, own(turn)), own(N.v("ADD", q, turn)))
 
     shade = N.add("GeometryNodeSetMeshNormal", mode="FREE", domain="CORNER")
-    L(out.outputs[0], shade.inputs["Mesh"])
+    L(skin, shade.inputs["Mesh"])
     L(N.v("NORMALIZE", N.v("CROSS_PRODUCT", bent(side), bent(N.v("CROSS_PRODUCT", look, side)))), shade.inputs["Custom Normal"])
-    done = N.switch("GEOMETRY", baked, geo, N.switch("GEOMETRY", shaded, out.outputs[0], shade.outputs[0]))
+    done = N.switch("GEOMETRY", baked, geo, N.switch("GEOMETRY", shaded, skin, shade.outputs[0]))
     clean = N.add("GeometryNodeRemoveAttribute")
     L(done, clean.inputs["Geometry"])
     clean.inputs["Name"].default_value = ATTR

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Jellify FX: any object wobbles, squashes and bounces like jelly."""
+from contextlib import nullcontext
 import time
 import uuid
 import bpy
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty,
                        PointerProperty, StringProperty)
-from . import engine, nodes
+from . import engine, nodes, skin
 
 SITE = "https://polyember.com"
 
@@ -24,6 +25,7 @@ FEELS = (
 _jobs = []          # jellies waiting for a bake, by name
 _now = {"name": "", "part": 0.0, "text": "", "stop": False, "work": None}
 _due = {"name": "", "at": 0.0}
+_skin = {"at": 0.0, "left": ()}
 _quiet = False
 
 
@@ -73,6 +75,34 @@ def _later():
                 if engine.state(ob, w.scene)[0] == "OLD":
                     bpy.ops.jellify_fx.bake("INVOKE_DEFAULT", target=name)
             break
+    return None
+
+
+@bpy.app.handlers.persistent
+def _edited(scene, dg):
+    """Something was edited: look a moment later whether a jelly got a new material or texture."""
+    if bpy.app.background or not any(dg.id_type_updated(t) for t in ("MATERIAL", "NODETREE", "OBJECT", "MESH", "CURVE")):
+        return
+    _skin["at"] = time.time() + 0.4
+    if not bpy.app.timers.is_registered(_follow):
+        bpy.app.timers.register(_follow, first_interval=0.4)
+
+
+def _follow():
+    """Its textures have to stay on the skin as well."""
+    if time.time() < _skin["at"] or _now["name"] or bpy.context.mode != "OBJECT" or bpy.app.is_job_running("RENDER"):
+        return 0.3
+    windows = bpy.context.window_manager.windows
+    if any(op.bl_idname.startswith(("NODE_OT", "TRANSFORM_OT")) for w in windows for op in w.modal_operators):
+        return 0.3
+    todo = skin.pending()
+    if todo == _skin["left"]:
+        return None
+    _skin["left"] = ()
+    if todo:
+        skin.sync()
+        with bpy.context.temp_override(window=windows[0]) if len(windows) else nullcontext():
+            bpy.ops.ed.undo_push(message="Jellify FX")
     return None
 
 
@@ -229,11 +259,14 @@ def wrap(main, parts, copy=None):
                 if i != len(o.modifiers) - 1:
                     o.modifiers.move(i, len(o.modifiers) - 1)
             rig = next((i for i, x in enumerate(o.modifiers) if x.type in engine.RIGS), None)
+            if rig is None and not any(x.type in engine.FIRST for x in o.modifiers):
+                rig = next((i for i, x in enumerate(o.modifiers) if x.type in engine.SHAPERS), None)
             if rig is not None and rig < list(o.modifiers).index(m):
                 r = o.modifiers.new(nodes.REST, "NODES")
                 r.node_group = nodes.rest_group()
                 r.show_expanded = False
                 o.modifiers.move(list(o.modifiers).index(r), rig)
+                o.modifiers.active = m
             p = o.jellify_fx
             p.role = "MAIN" if o == main else "PART"
             p.main = None if o == main else main
@@ -269,6 +302,7 @@ def unwrap(main):
 def sweep(caches=()):
     """Remove stored bakes and node groups nobody uses any more."""
     nodes.sweep(caches)
+    skin.sync()
     for g in list(bpy.data.node_groups):
         if g.get(nodes.TAG) is not None and g.users == 0:
             bpy.data.node_groups.remove(g)
@@ -739,6 +773,7 @@ def _loaded(*_):
     _due["name"] = ""
     _jobs.clear()
     _show()
+    _skin["left"] = ()
 
 
 @bpy.app.handlers.persistent
@@ -749,10 +784,12 @@ def _show(*_):
             if engine.ours(o):
                 engine.ours(o).show_viewport = True
             o.jellify_fx.paused = False
+    _skin["left"] = skin.pending()              # an undo step is left as it is, or the next undo could never get past it
 
 
 HANDLERS = [(getattr(bpy.app.handlers, n), h) for n, h in (("load_pre", _before), ("undo_pre", _before), ("redo_pre", _before),
                                                            ("load_post", _loaded), ("undo_post", _show), ("redo_post", _show))]
+HANDLERS.append((bpy.app.handlers.depsgraph_update_post, _edited))
 
 
 def register():
@@ -768,6 +805,8 @@ def unregister():
     halt()
     if bpy.app.timers.is_registered(_later):
         bpy.app.timers.unregister(_later)
+    if bpy.app.timers.is_registered(_follow):
+        bpy.app.timers.unregister(_follow)
     for hs, h in HANDLERS:
         if h in hs:
             hs.remove(h)
