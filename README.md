@@ -54,4 +54,6 @@ Needs Blender 5.0 or newer. Free. License: GPL 3.0 or later.
 
 ![Jellify FX](images/jellify_fx_07.jpg)
 
+![Jellify FX](images/jellify_fx_08.jpg)
+
 More add-ons: https://polyember.com
