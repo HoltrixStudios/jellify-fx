@@ -5,6 +5,7 @@ import json
 import math
 import random
 import time
+import zlib
 import numpy as np
 import bpy
 from mathutils.bvhtree import BVHTree
@@ -15,7 +16,8 @@ RIGS = {"ARMATURE", "HOOK", "LATTICE", "MESH_DEFORM", "SURFACE_DEFORM", "CURVE"}
 # these move the points but not Blender's undeformed coordinates, so for the textures the place before them is kept. Not with modifiers that want to come first
 SHAPERS = {"SIMPLE_DEFORM", "DISPLACE", "CAST", "SMOOTH", "CORRECTIVE_SMOOTH", "LAPLACIANSMOOTH", "LAPLACIANDEFORM", "WARP", "WAVE", "SHRINKWRAP"}
 FIRST = {"MULTIRES", "SOFT_BODY", "CLOTH", "COLLISION", "PARTICLE_SYSTEM"}
-VIEW, RENDER = 120000, 1500000  # most triangles after splitting: per part in the viewport, per jelly in the render
+VIEW, RENDER = 120000, 1500000 if nodes.FREE else 400000      # most triangles after splitting: per part in the viewport, per jelly in the render. Less where they are stored in the file, before Blender 4.5
+PANEL = {"show_expanded", "is_active", "use_pin_to_last", "type", "is_override_data", "execution_time", "persistent_uid"}      # of a modifier, has nothing to do with the shape
 NONE = -1e9                 # "no floor" value in the stored frames
 LIVE = ("mode", "feel", "softness", "wobble", "settle", "stretch", "keep", "group", "floor_on", "floor",
         "bounce", "gravity", "stand", "drop_from", "touch", "detail", "accuracy", "add_detail", "scene_range", "start", "end")
@@ -90,8 +92,24 @@ def line_up(main, scene):
     return out
 
 
-def recipe(main, scene):
-    """Everything the bake depends on, as text. If it changes, the bake is old."""
+def made_of(o):
+    """Short text that changes with the shape of an object, its UV maps and the modifiers before the jelly."""
+    out = []
+    if o.type == "MESH":
+        for data, name, n in [(o.data.vertices, "co", 3)] + [(u.uv, "vector", 2) for u in o.data.uv_layers]:
+            a = np.empty(len(data) * n, np.float32)
+            data.foreach_get(name, a)
+            out.append(zlib.crc32(a.tobytes()))
+    moves = o.animation_data is not None and (o.animation_data.action or o.animation_data.drivers)
+    for m in o.modifiers:
+        if nodes.is_ours(m):
+            break
+        out.append([m.type] if moves else [m.type] + [round(x, 5) if isinstance(x, float) else x for x in (getattr(m, p.identifier) for p in m.bl_rna.properties if p.type in {"INT", "FLOAT", "BOOLEAN", "ENUM"} and p.identifier not in PANEL and not getattr(p, "is_array", False) and not (p.type == "ENUM" and p.is_enum_flag))])
+    return out
+
+
+def recipe(main, scene, new=False):
+    """Everything the bake depends on, as text. If it changes, the bake is old. new: for a bake that is about to be made."""
     p = main.jellify_fx
     d = {k: (round(v, 5) if isinstance(v, float) else v) for k, v in ((k, getattr(p, k)) for k in LIVE)}
     d["range"], d["fps"] = span(main, scene), round(rate(scene), 4)
@@ -102,6 +120,9 @@ def recipe(main, scene):
     on = lean.all_of(who)
     if on:
         d["leaning"] = sorted((o.name, [s.material.name if s.material else "" for s in o.material_slots] if whole else 0) for o, (_, whole, _) in on.items())
+    split = [o for o in who if ours(o) and (nodes.get(ours(o), "Kept") or 0) >= nodes.SPLIT]
+    if split and not new:
+        d["split"] = sorted((o.name, made_of(o)) for o in split)
     hit = []
     for o in hitters(main, scene):
         m = owner(o)
@@ -123,8 +144,11 @@ def _state(main, scene):
     c = cache_of(main)
     if c is None or not c.get("recipe"):
         return "NONE", "Not baked yet"
-    if c["recipe"] != recipe(main, scene):
-        a, b = json.loads(c["recipe"]), json.loads(recipe(main, scene))
+    a, b = c["recipe"], recipe(main, scene)
+    if a != b and nodes.FREE:                   # baked before Blender 4.5: modifiers have other settings there, only the mesh can be compared
+        a, b = (json.dumps(dict(x, split=[[n, [i for i in v if isinstance(i, int)]] for n, v in x.get("split", ())]), sort_keys=True) for x in (json.loads(a), json.loads(b)))
+    if a != b:
+        a, b = json.loads(a), json.loads(b)
         if a.get("fps") != b.get("fps") and {k: v for k, v in a.items() if k != "fps"} == {k: v for k, v in b.items() if k != "fps"}:
             return "OLD", "Frame rate changed. Bake again"
         return "OLD", "Settings changed. Bake again"
@@ -479,7 +503,7 @@ class Bake:
         self.p = {k: getattr(main.jellify_fx, k) for k in LIVE}
         self.fps = rate(scene)
         self.first, self.last = span(main, scene)
-        self.text = recipe(main, scene)         # as it is now: a setting changed while baking makes the bake old
+        self.text = recipe(main, scene, True)         # as it is now: a setting changed while baking makes the bake old
         self.took = 0.0
 
     def main(self):
@@ -569,6 +593,9 @@ class Bake:
                 g["track"] = thin(g["home"], 500)
         seen_as = {}                            # leaning parts: the first shape, and whether it changes later
         self.alive = set()
+        self.alter = set()                      # not before Blender 4.5: parts whose own shape changes
+        loose = [] if nodes.FREE else [k for k, o in enumerate(who) if k not in self.lean and not parts[k]["bends"] and (len(o.modifiers) > 1 or o.type != "MESH" or o.data.shape_keys)]
+        some = set(np.linspace(pre, n - 1, 13).round().astype(int).tolist())
         still = False
         if pre > 6:                             # nothing moves before the start: no need to read all of it
             seen = []
@@ -606,6 +633,11 @@ class Bake:
                     a = seen_as.setdefault(k, g)
                     if g and a and g["co"].shape == a["co"].shape and len(g["co"]) and self._other(k, a["co"], g["co"], i):
                         self.alive.add(k)
+            for k in loose if i in some else ():
+                g = grab(bpy.data.objects[self.who[k]], dg)
+                a = parts[k]["co"]
+                if g is None or g["co"].shape != a.shape or np.abs(g["co"] - a).max(initial=0) > 1e-5 * max(np.ptp(a, 0).max(initial=0), 1e-9):
+                    self.alter.add(k)
             for k, nm in enumerate(self.hitn):
                 o = bpy.data.objects.get(nm)
                 if o is None:
@@ -1026,7 +1058,11 @@ class Bake:
         if None in who or any(ours(o) is None for o in who):
             raise Problem("The jelly was changed while baking. Bake again")
         show, render = self._detail(who, D)
-        shapes = self._shapes(who)
+        split = {} if nodes.FREE else {k: (show[k], render[k]) for k, g in enumerate(self.parts) if show[k] and not g["bends"] and k not in self.alive}
+        dress = {} if nodes.FREE else {k: (show[k], render[k]) for k in self.alive if show[k]}
+        shapes = self._shapes(who, split, dress)
+        for k in set(split) - self.alter:
+            show[k] = render[k] = 0             # done already
         kept = [ours(o, nodes.REST) is not None for o in who]
         path = np.concatenate((self.M[pre:], self.C[pre:]), 1).astype(np.float32)
         old = cache_of(main)
@@ -1038,7 +1074,7 @@ class Bake:
         me.vertices.foreach_set("co", out.ravel())
         if old is None or shared:
             ob = bpy.data.objects.new(name, me)
-            ob[nodes.TAG] = 1
+            nodes.tag(ob)
         else:
             ob, was = old, old.data
             ob.data = me
@@ -1062,18 +1098,23 @@ class Bake:
                       Nodes_X=d[0], Nodes_Y=d[1], Nodes_Z=d[2], Origin=tuple(cage.org), Cell=tuple(cage.sp),
                       Axis_X=tuple(T[:3, 0]), Axis_Y=tuple(T[:3, 1]), Axis_Z=tuple(T[:3, 2]), Axis_O=tuple(T[:3, 3]),
                       Detail=show[k], Detail_Render=render[k], Posed=bool(self.parts[k]["bends"]), Rest_Kept=kept[k],
-                      **self._keep(o, k, shapes.get(k)))
+                      **self._keep(o, k, shapes.get(k), nodes.LEAN if k in dress else nodes.FOLLOW if k in self.alter else nodes.SPLIT if k in split else 0))
         nodes.sweep(gone)
+        if split or dress:
+            now = json.loads(recipe(main, self.scene))
+            self.text = json.dumps(dict(json.loads(self.text), split=now["split"]), sort_keys=True)
         ob["recipe"] = self.text
         skin.sync()
 
-    def _shapes(self, who):
-        """The unbent shape of every leaning part, as in the viewport and as in the render: meshes, and points for every frame if it changes."""
-        out = {k: [None] * 4 for k in self.lean}
+    def _shapes(self, who, split, dress):
+        """The unbent shape of every leaning part, as in the viewport and as in the render: meshes, and points for every frame if it changes.
+        split: parts to store with their faces split already, and how often. Those that change by themselves come whole as well, to be split again on every frame.
+        dress: leaning parts that change. They get a split copy beside the whole one."""
+        out = {k: [None] * 6 for k in {**self.lean, **split}}
         if not out:
             return out
         sc, shown = self.scene, (self.scene.frame_current, self.scene.frame_subframe)
-        obs = {k: who[k] for k in self.lean}
+        obs = {k: who[k] for k in out}
         with self._plain(who):
             for turn in (0, 1):
                 with self._turn(obs, turn) as differ:
@@ -1084,6 +1125,27 @@ class Bake:
                     dg.update()
                     for k in differ:
                         out[k][turn] = bpy.data.meshes.new_from_object(obs[k].evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+        for k, (show, render) in split.items():
+            a, b = out[k][:2]
+            old = {a, b} - {None}
+            if k in self.alter:
+                a, b = out[k][2:4] = self._split(a, 0), self._split(b or a, 0)
+            out[k][:2] = self._split(a, show), self._split(b or a, render)
+            for me in out[k][:2]:
+                me["jellify_fx_slots"] = list(me.materials) == [s.material for s in who[k].material_slots]
+            for me in old:
+                bpy.data.meshes.remove(me)
+        for k, (show, render) in dress.items():
+            a, b = out[k][:2]
+            if a is None:
+                continue
+            out[k][4:] = self._split(a, show), self._split(b or a, render)
+            out[k][:2] = self._split(a, 0), b and self._split(b, 0)
+            for me in out[k]:
+                if me:
+                    me["jellify_fx_slots"] = list(me.materials) == [s.material for s in who[k].material_slots]
+            for me in {a, b} - {None}:
+                bpy.data.meshes.remove(me)
         for k, both in self.steps.items():
             for turn, seq in enumerate(both):
                 me = out[k][turn]
@@ -1099,19 +1161,43 @@ class Bake:
         sc.frame_set(shown[0], subframe=shown[1])
         return out
 
-    def _keep(self, o, k, shapes):
+    def _split(self, me, level):
+        """A copy with every face split, shaded like the whole one. Splitting alone makes the pieces of a round wall look flat,
+        and only from here can an older Blender be told otherwise. The jelly turns this shading along."""
+        was = np.empty(len(me.loops) * 3, np.float32)
+        me.corner_normals.foreach_get("vector", was)
+        me.attributes.new("jellify_fx_shade", "FLOAT_VECTOR", "CORNER").data.foreach_set("vector", was)
+        ob, tree = bpy.data.objects.new("Jellify FX Split", me), nodes.split_group(level)
+        try:
+            ob.modifiers.new("Split", "NODES").node_group = tree
+            self.scene.collection.objects.link(ob)
+            self.layer.update()
+            dg = self.layer.depsgraph
+            new = bpy.data.meshes.new_from_object(ob.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+        finally:
+            bpy.data.objects.remove(ob)
+            bpy.data.node_groups.remove(tree)
+        n = np.empty(len(new.loops) * 3, np.float32)
+        new.attributes["jellify_fx_shade"].data.foreach_get("vector", n)
+        for m in (me, new):
+            m.attributes.remove(m.attributes["jellify_fx_shade"])
+        new.polygons.foreach_set("use_smooth", np.ones(len(new.polygons), bool))
+        new.normals_split_custom_set(solver.unit(n.reshape(-1, 3).astype(float)).tolist())
+        return new
+
+    def _keep(self, o, k, shapes, split=0):
         """Hidden objects for the stored shapes, as inputs for the modifier."""
         obs = []
-        for me, name in zip(shapes or (None,) * 4, ("Shape", "Shape", "Steps", "Steps")):
+        for me, name in zip(shapes or (None,) * 6, ("Shape", "Shape", "Steps", "Steps", "Dress", "Dress")):
             if me is not None:
                 me.name = "Jellify FX %s %s" % (name, o.name)
                 me[nodes.TAG] = 1
                 me = bpy.data.objects.new(me.name, me)
-                me[nodes.TAG] = 1
+                nodes.tag(me)
             obs.append(me)
-        a, b, c, d = obs
-        return {"Shape": a, "Shape_Render": b or a, "Steps": c, "Steps_Render": d if b else c,
-                "Kept": 0 if a is None else 2 if self.lean[k][1] else 1, "Carried": bool(a and self.lean[k][0])}
+        a, b, c, d, e, f = obs
+        return {**({} if nodes.FREE else {"Dress": e, "Dress_Render": f}), "Shape": a, "Shape_Render": b or a, "Steps": c, "Steps_Render": d if b else c,
+                "Kept": 0 if a is None else split or (2 if self.lean[k][1] else 1), "Carried": bool(a and k in self.lean and self.lean[k][0])}
 
     @staticmethod
     def _finer(o):

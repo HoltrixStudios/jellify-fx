@@ -8,7 +8,6 @@ from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProp
                        PointerProperty, StringProperty)
 from . import engine, nodes, skin
 
-SITE = "https://polyember.com"
 
 MODES = (
     ("WOBBLE", "Wobble", "The object keeps its own animation, the body lags behind, jiggles and settles"),
@@ -720,7 +719,7 @@ class JFX_PT_main(bpy.types.Panel):
     def foot(lay):
         row = lay.row()
         row.scale_y = 0.8
-        row.operator("wm.url_open", text="More add-ons", icon="URL", emboss=False).url = SITE
+        row.operator("wm.url_open", text="More add-ons", icon="URL").url = "https://polyember.com/?s=addon-jellify_fx-site#addons"
 
 
 class JFX_PT_more(bpy.types.Panel):

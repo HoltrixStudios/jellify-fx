@@ -22,7 +22,12 @@ INPUTS = (
     ("Shape", "Object", None), ("Shape Render", "Object", None), ("Steps", "Object", None), ("Steps Render", "Object", None),
     ("Kept", "Int", 0), ("Carried", "Bool", False), ("Skin Scale", "Vector", (0, 0, 0)),
 )
-STORED = ("Cache", "Shape", "Shape Render", "Steps", "Steps Render")
+WHOLE = hasattr(bpy.types, "FunctionNodeIntegerMath")      # not in Blender 4.2
+FREE = hasattr(bpy.types, "GeometryNodeSetMeshNormal")     # not before Blender 4.5: there the bake stores split parts with their shading, see engine.py
+SPLIT, FOLLOW, LEAN = 3, 4, 5                              # "Kept" for those. FOLLOW: the part changes its shape by itself, the stored one goes along. LEAN: the same for a leaning part
+if not FREE:
+    INPUTS += (("Dress", "Object", None), ("Dress Render", "Object", None))        # the split copy for LEAN
+STORED = ("Cache", "Shape", "Shape Render", "Steps", "Steps Render", "Dress", "Dress Render")
 
 
 class _Net:
@@ -52,7 +57,25 @@ class _Net:
         return self.plug(self.add("ShaderNodeMath", operation=op), *v)
 
     def i(self, op, *v):
+        if not WHOLE:                           # exact as long as the numbers stay under 16 million, see far()
+            return self.m(op, *v)
         return self.plug(self.add("FunctionNodeIntegerMath", operation=op), *v)
+
+    def far(self, frame, size, index):
+        """frame * size + index as a whole number of any size, for Blender 4.2. Only Accumulate Field adds whole numbers there."""
+        toint = lambda x: self.plug(self.add("FunctionNodeFloatToInt", rounding_mode="ROUND"), x)
+        high = self.m("FLOOR", self.m("DIVIDE", size, 4096.0))
+        low = self.m("SUBTRACT", size, self.m("MULTIPLY", high, 4096.0))
+        a, b = toint(self.m("MULTIPLY", self.m("MULTIPLY", frame, high), 4096.0)), toint(self.m("MULTIPLY", frame, low))
+
+        def nth(n, yes, no):
+            return self.switch("INT", self.plug(self.add("FunctionNodeCompare", data_type="INT", operation="EQUAL"), index, n), no, yes)
+
+        def add(x, out):
+            n = self.add("GeometryNodeAccumulateField", data_type="INT", domain="POINT")
+            self.plug(n, x)
+            return next(s for s in n.outputs if s.enabled and s.name == out)
+        return add(nth(0, add(nth(0, a, nth(1, b, 0)), "Total"), 1), "Leading")
 
     def v(self, op, *v):
         n = self.add("ShaderNodeVectorMath", operation=op)
@@ -88,8 +111,13 @@ def _new(name):
 
 def _find(name):
     for g in bpy.data.node_groups:
-        if g.get(TAG) == VERSION and g.name.split(".")[0] == name and g.library is None:
+        if _current(g) and g.name.split(".")[0] == name and g.library is None:
             return g
+
+
+def _current(g):
+    """Made by this version, and not in a Blender that can do less or more."""
+    return g.get(TAG) == VERSION and (g.name.split(".")[0] != MOVE or bool(g.get(TAG + "_simple")) != FREE)
 
 
 def rest_group():
@@ -113,6 +141,8 @@ def move_group():
     if g:
         return g
     g = _new(MOVE)
+    if not FREE:
+        g[TAG + "_simple"] = 1
     for name, kind, value in INPUTS:
         s = g.interface.new_socket(name, in_out="INPUT", socket_type="NodeSocket" + kind)
         if value is not None:
@@ -149,10 +179,16 @@ def move_group():
             L(idx, s.inputs["Index"])
         return s.outputs[0]
 
-    s0 = sample(cache.outputs["Geometry"], N.i("ADD", N.i("MULTIPLY", toint(f0), count), index))
-    s1 = sample(cache.outputs["Geometry"], N.i("ADD", N.i("MULTIPLY", toint(f1), count), index))
+    def nth(frame, size):
+        return N.i("ADD", N.i("MULTIPLY", toint(frame), size), index) if WHOLE else N.far(frame, size, index)
+
+    s0 = sample(cache.outputs["Geometry"], nth(f0, count))
+    s1 = sample(cache.outputs["Geometry"], nth(f1, count))
     pts = N.add("GeometryNodePoints")
     L(count, pts.inputs["Count"])
+    if not WHOLE:                               # far() needs points that are there already
+        pts, new = N.add("GeometryNodeSetPosition"), pts
+        L(new.outputs[0], pts.inputs["Geometry"])
     L(N.v("ADD", s0, N.v("SCALE", N.v("SUBTRACT", s1, s0), part)), pts.inputs["Position"])
     cage = pts.outputs[0]
 
@@ -160,6 +196,8 @@ def move_group():
     view = N.add("GeometryNodeIsViewport").outputs[0]
     baked = N.plug(N.add("FunctionNodeCompare", data_type="INT", operation="GREATER_THAN"), I["Frames"], 0)
     kept = N.plug(N.add("FunctionNodeBooleanMath", operation="AND"), baked, N.plug(N.add("FunctionNodeCompare", data_type="INT", operation="GREATER_THAN"), I["Kept"], 0))
+    if not FREE:
+        kept = N.plug(N.add("FunctionNodeBooleanMath", operation="NIMPLY"), kept, N.plug(N.add("FunctionNodeCompare", data_type="INT", operation="EQUAL"), I["Kept"], FOLLOW))
 
     def stored(a, b):
         o = N.add("GeometryNodeObjectInfo", transform_space="ORIGINAL")
@@ -174,8 +212,7 @@ def move_group():
     L(real.outputs[0], come.inputs["Geometry"])
     fits = N.plug(N.add("FunctionNodeCompare", data_type="INT", operation="EQUAL"), come.outputs["Point Count"], points)
     fits = N.plug(N.add("FunctionNodeBooleanMath", operation="AND"), fits, N.plug(N.add("FunctionNodeCompare", data_type="INT", operation="EQUAL"), I["Kept"], 1))
-    p0 = sample(steps, N.i("ADD", N.i("MULTIPLY", toint(f0), points), index))
-    p1 = sample(steps, N.i("ADD", N.i("MULTIPLY", toint(f1), points), index))
+    p0, p1 = sample(steps, nth(f0, points)), sample(steps, nth(f1, points))
     moving = N.plug(N.add("FunctionNodeCompare", data_type="INT", operation="GREATER_THAN"), many, 0)
     own_shape = N.add("GeometryNodeSetPosition")
     L(N.switch("GEOMETRY", fits, shape, real.outputs[0]), own_shape.inputs["Geometry"])
@@ -192,6 +229,14 @@ def move_group():
         return [c.outputs[0]] + [c.outputs["v%d" % i] for i in range(len(values))]
 
     whole, shading = capture(mesh, "CORNER", N.add("GeometryNodeInputNormal").outputs[0])     # how it is shaded before it is split
+    if not FREE:                                # which edges are sharp, or lie at a flat face
+        c = N.add("GeometryNodeCaptureAttribute", domain="EDGE")
+        c.capture_items.new("BOOLEAN", "sharp")
+        flat = N.plug(N.add("FunctionNodeBooleanMath", operation="NOT"), N.add("GeometryNodeInputShadeSmooth").outputs[0])
+        flat = N.plug(N.add("GeometryNodeFieldOnDomain", data_type="BOOLEAN", domain="FACE"), flat)
+        L(mesh, c.inputs[0])
+        L(N.plug(N.add("FunctionNodeBooleanMath", operation="OR"), flat, N.plug(N.add("FunctionNodeBooleanMath", operation="NOT"), N.add("GeometryNodeInputEdgeSmooth").outputs[0])), c.inputs["sharp"])
+        whole, sharp = c.outputs[0], c.outputs["sharp"]
     tri = N.add("GeometryNodeTriangulate")
     L(whole, tri.inputs["Mesh"])
     L(N.plug(N.add("FunctionNodeCompare", data_type="INT", operation="GREATER_THAN"), N.add("GeometryNodeInputMeshFaceNeighbors").outputs["Vertex Count"], 4), tri.inputs["Selection"])
@@ -201,6 +246,21 @@ def move_group():
     L(level, fine.inputs["Level"])
     more = N.plug(N.add("FunctionNodeCompare", data_type="INT", operation="GREATER_THAN"), level, 0)
     geo = N.switch("GEOMETRY", more, mesh, fine.outputs[0])
+    if not FREE:                                # the stored split part, with its points where splitting the part as it is now puts them: its shading comes along
+        follows = N.plug(N.add("FunctionNodeCompare", data_type="INT", operation="EQUAL"), come.outputs["Point Count"], many)
+        follows = N.plug(N.add("FunctionNodeBooleanMath", operation="AND"), follows, N.plug(N.add("FunctionNodeCompare", data_type="INT", operation="EQUAL"), I["Kept"], FOLLOW))
+        follows = N.plug(N.add("FunctionNodeBooleanMath", operation="AND"), follows, baked)
+        now = N.plug(N.add("GeometryNodeSetPosition"), steps, None, sample(real.outputs[0], index))
+        now = N.plug(N.add("GeometryNodeSubdivideMesh"), now, level)
+        geo = N.switch("GEOMETRY", follows, geo, N.plug(N.add("GeometryNodeSetPosition"), shape, None, sample(now, index)))
+        dress, pieces = stored("Dress", "Dress Render")
+        size = N.add("GeometryNodeAttributeDomainSize", component="MESH")
+        L(fine.outputs[0], size.inputs["Geometry"])
+        leans = N.plug(N.add("FunctionNodeCompare", data_type="INT", operation="EQUAL"), size.outputs["Point Count"], pieces)
+        leans = N.plug(N.add("FunctionNodeBooleanMath", operation="AND"), leans, N.plug(N.add("FunctionNodeCompare", data_type="INT", operation="EQUAL"), I["Kept"], LEAN))
+        leans = N.plug(N.add("FunctionNodeBooleanMath", operation="AND"), leans, baked)
+        geo = N.switch("GEOMETRY", leans, geo, N.plug(N.add("GeometryNodeSetPosition"), dress, None, sample(fine.outputs[0], index)))
+        follows = N.plug(N.add("FunctionNodeBooleanMath", operation="OR"), follows, leans)
 
     # place of every vertex in the cage
     att = N.add("GeometryNodeInputNamedAttribute", data_type="FLOAT_VECTOR")
@@ -287,8 +347,20 @@ def move_group():
     skin = store(store(out.outputs[0], SKIN, "FLOAT_VECTOR", was), ON, "FLOAT", 1.0)
     before = att.outputs[0]
     rigged = N.plug(N.add("FunctionNodeBooleanMath", operation="NIMPLY"), I["Rest Kept"], kept)
+    if not FREE:                                # stored split: its points know the place before the modifiers in front
+        split = N.plug(N.add("FunctionNodeBooleanMath", operation="AND"), I["Rest Kept"], N.plug(N.add("FunctionNodeCompare", data_type="INT", operation="EQUAL"), I["Kept"], SPLIT))
+        was = N.switch("VECTOR", split, was, before)
     skin = N.switch("GEOMETRY", rigged, *(store(skin, SHIFT, "FLOAT_VECTOR", N.v("MULTIPLY", N.v("SUBTRACT", a, b), I["Skin Scale"]))
                                           for a, b in ((place, was), (moved_to(before, shift(before)[0]), before))))
+
+    if not FREE:                                # what could not be stored: smooth inside every old face, sharp where it was
+        soft = N.add("GeometryNodeSetShadeSmooth", domain="FACE")
+        L(skin, soft.inputs[0])
+        edge = N.add("GeometryNodeSetShadeSmooth", domain="EDGE")
+        L(soft.outputs[0], edge.inputs[0])
+        L(N.plug(N.add("FunctionNodeBooleanMath", operation="NOT"), sharp), edge.inputs["Shade Smooth"])
+        bare = N.plug(N.add("FunctionNodeBooleanMath", operation="NIMPLY"), shaded, follows)
+        return _end(g, N, I, N.switch("GEOMETRY", baked, geo, N.switch("GEOMETRY", bare, skin, edge.outputs[0])))
 
     # split pieces of a round wall are flat: the shading from before the split comes back, bent the way the jelly bends there
     look = N.v("NORMALIZE", shading)
@@ -306,12 +378,29 @@ def move_group():
     shade = N.add("GeometryNodeSetMeshNormal", mode="FREE", domain="CORNER")
     L(skin, shade.inputs["Mesh"])
     L(N.v("NORMALIZE", N.v("CROSS_PRODUCT", bent(side), bent(N.v("CROSS_PRODUCT", look, side)))), shade.inputs["Custom Normal"])
-    done = N.switch("GEOMETRY", baked, geo, N.switch("GEOMETRY", shaded, skin, shade.outputs[0]))
+    return _end(g, N, I, N.switch("GEOMETRY", baked, geo, N.switch("GEOMETRY", shaded, skin, shade.outputs[0])))
+
+
+def _end(g, N, I, done):
+    L = g.links.new
     clean = N.add("GeometryNodeRemoveAttribute")
     L(done, clean.inputs["Geometry"])
     clean.inputs["Name"].default_value = ATTR
     keep = N.switch("GEOMETRY", I["Rest Kept"], done, clean.outputs[0])
     L(keep, N.add("NodeGroupOutput").inputs[0])
+    return g
+
+
+def split_group(level):
+    """Splits a mesh like move_group does. For Blender before 4.5, where a bake makes such parts once."""
+    g = _new("Jellify FX Split")
+    N, L = _Net(g), g.links.new
+    tri, fine = N.add("GeometryNodeTriangulate"), N.add("GeometryNodeSubdivideMesh")
+    L(N.add("NodeGroupInput").outputs[0], tri.inputs["Mesh"])
+    L(N.plug(N.add("FunctionNodeCompare", data_type="INT", operation="GREATER_THAN"), N.add("GeometryNodeInputMeshFaceNeighbors").outputs["Vertex Count"], 4), tri.inputs["Selection"])
+    L(tri.outputs[0], fine.inputs["Mesh"])
+    fine.inputs["Level"].default_value = level
+    L(fine.outputs[0], N.add("NodeGroupOutput").inputs[0])
     return g
 
 
@@ -345,6 +434,13 @@ def get(mod, name):
     return value(mod, i) if i else None
 
 
+def tag(ob):
+    """Marks a hidden object as ours. Before Blender 5.0 a value with the name of our settings on objects would overwrite those."""
+    ob[TAG + "_stored"] = 1
+    if bpy.app.version >= (5, 0, 0):
+        ob[TAG] = 1
+
+
 def stored(mod):
     """The hidden objects a modifier plays from."""
     return {o for o in (get(mod, n) for n in STORED) if o is not None}
@@ -353,11 +449,13 @@ def stored(mod):
 def renew(mod):
     """Give a modifier from an older file the node group of this version, with everything set as it was."""
     old = mod.node_group
-    if old.get(TAG) == VERSION and old.library is None:
+    if _current(old) and old.library is None:
         return
     was = {n: get(mod, n) for n in _ids(mod) if n != "Geometry"}
+    was = {n: tuple(v) if hasattr(v, "__len__") else v for n, v in was.items()}        # copies: what the modifier holds is gone with the old group
     mod.node_group = move_group()
-    put(mod, **{n.replace(" ", "_"): v for n, v in was.items() if v is not None})
+    have = _ids(mod)
+    put(mod, **{n.replace(" ", "_"): v for n, v in was.items() if v is not None and n in have})
     if old.users == 0 and old.library is None:
         bpy.data.node_groups.remove(old)
 

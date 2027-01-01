@@ -80,9 +80,20 @@ def _todo(tree):
     return wrong, direct, bare
 
 
+def _at(n):
+    """Where a node is, also inside a frame."""
+    if hasattr(n, "location_absolute"):
+        return n.location_absolute
+    x, y = n.location
+    while n.parent:                             # before Blender 4.4
+        n = n.parent
+        x, y = x + n.location[0], y + n.location[1]
+    return x, y
+
+
 def _place(n, beside, dx, dy):
     n.hide, n.select = True, False
-    n.location = beside.location_absolute[0] + dx, beside.location_absolute[1] + dy
+    n.location = _at(beside)[0] + dx, _at(beside)[1] + dy
 
 
 def _out(tree, n):
@@ -201,6 +212,15 @@ def _scale(o):
     return tuple(0.5 / s if abs(s) > 1e-12 else 0.0 for s in o.data.texspace_size)
 
 
+def _paint():
+    """Parts that are stored split, see engine.py, and do not show the materials the object has now: mesh, number, material."""
+    for o, m in _parts():
+        for t in nodes.stored(m) if (nodes.get(m, "Kept") or 0) >= nodes.SPLIT else ():
+            have = list(t.data.materials)
+            if t.data.get("jellify_fx_slots"):
+                yield from ((t.data, i, s.material) for i, s in enumerate(o.material_slots) if i >= len(have) or have[i] != s.material)
+
+
 def _plan():
     seen, mats, scales = set(), set(), []
     for o, m in _parts():
@@ -220,11 +240,16 @@ def _plan():
 def pending():
     """What sync() would do, as something to compare. Empty if everything is in place."""
     scales, lead, back = _plan()
-    return tuple([m.id_data.name for m, _ in scales] + [(t.as_pointer(), 1) for t in lead] + [(t.as_pointer(), 0) for t in back])
+    return tuple([m.id_data.name for m, _ in scales] + [(me.name, i) for me, i, _ in _paint()] + [(t.as_pointer(), 1) for t in lead] + [(t.as_pointer(), 0) for t in back])
 
 
 def sync():
     """Bring every material in line: those on a jelly get the node, all others are as they were."""
+    for me, i, x in list(_paint()):
+        if i < len(me.materials):
+            me.materials[i] = x
+        else:
+            me.materials.append(x)
     scales, lead, back = _plan()
     for m, k in scales:
         nodes.put(m, Skin_Scale=k)
