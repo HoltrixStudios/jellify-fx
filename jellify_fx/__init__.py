@@ -23,7 +23,7 @@ FEELS = (
 
 _jobs = []          # jellies waiting for a bake, by name
 _now = {"name": "", "part": 0.0, "text": "", "stop": False, "work": None}
-_due = {"name": "", "at": 0.0}
+_due = {}         # names of the jellies to bake again, and when
 _skin = {"at": 0.0, "left": ()}
 _quiet = False
 
@@ -54,27 +54,32 @@ def changed(self, context):
         return
     if _now["name"] == ob.name:
         _now["stop"] = True
-    _due.update(name=ob.name, at=time.time() + 0.45)
+    _due[ob.name] = time.time() + 0.45
     if not bpy.app.timers.is_registered(_later):
         bpy.app.timers.register(_later, first_interval=0.2)
 
 
 def _later():
-    if not _due["name"]:
+    if not _due:
         return None
-    if time.time() < _due["at"] or _now["name"]:
+    name = next((n for n, at in _due.items() if time.time() >= at), None)
+    if name is None or _now["name"]:
         return 0.2
-    name, _due["name"] = _due["name"], ""
+    del _due[name]
+    again = 0.2 if _due else None
     ob = bpy.data.objects.get(name)
-    if ob is None or ob.jellify_fx.role != "MAIN":
-        return None
+    if ob is None or ob.jellify_fx.role != "MAIN" or not ob.jellify_fx.auto:
+        return again
     for w in bpy.context.window_manager.windows:
         if ob.name in w.scene.objects:
             with bpy.context.temp_override(window=w, screen=w.screen, scene=w.scene, view_layer=w.view_layer):
                 if engine.state(ob, w.scene)[0] == "OLD":
+                    if not bpy.ops.jellify_fx.bake.poll():      # in Edit Mode: it waits until that is over
+                        _due[name] = time.time() + 0.5
+                        return 0.5
                     bpy.ops.jellify_fx.bake("INVOKE_DEFAULT", target=name)
             break
-    return None
+    return again
 
 
 @bpy.app.handlers.persistent
@@ -761,17 +766,22 @@ CLASSES = (JFX_Collider, JFX_Settings, JFX_New, JFX_OT_apply, JFX_OT_bake, JFX_O
 
 @bpy.app.handlers.persistent
 def _before(*_):
-    """Undo, redo or another file: nothing the running bake holds is valid afterwards."""
+    """Undo, redo or another file: nothing the running bake holds is valid afterwards, and nothing waits to be baked any more."""
     halt()
+    _due.clear()
 
 
 @bpy.app.handlers.persistent
 def _loaded(*_):
     """A file saved in the middle of a bake opens with the jelly switched on."""
     _now.update(name="", stop=False, work=None)
-    _due["name"] = ""
+    _due.clear()
     _jobs.clear()
     _show()
+    for s in bpy.data.scenes:
+        for o in s.objects:
+            if o.jellify_fx.role == "MAIN":
+                engine.adopt(o, s)
     _skin["left"] = ()
 
 
@@ -802,6 +812,7 @@ def register():
 
 def unregister():
     halt()
+    _due.clear()
     if bpy.app.timers.is_registered(_later):
         bpy.app.timers.unregister(_later)
     if bpy.app.timers.is_registered(_follow):

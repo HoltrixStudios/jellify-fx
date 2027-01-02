@@ -92,11 +92,11 @@ def line_up(main, scene):
     return out
 
 
-def made_of(o):
+def made_of(o, maps=True):
     """Short text that changes with the shape of an object, its UV maps and the modifiers before the jelly."""
     out = []
     if o.type == "MESH":
-        for data, name, n in [(o.data.vertices, "co", 3)] + [(u.uv, "vector", 2) for u in o.data.uv_layers]:
+        for data, name, n in [(o.data.vertices, "co", 3)] + [(u.uv, "vector", 2) for u in o.data.uv_layers if maps]:
             a = np.empty(len(data) * n, np.float32)
             data.foreach_get(name, a)
             out.append(zlib.crc32(a.tobytes()))
@@ -106,6 +106,17 @@ def made_of(o):
             break
         out.append([m.type] if moves else [m.type] + [round(x, 5) if isinstance(x, float) else x for x in (getattr(m, p.identifier) for p in m.bl_rna.properties if p.type in {"INT", "FLOAT", "BOOLEAN", "ENUM"} and p.identifier not in PANEL and not getattr(p, "is_array", False) and not (p.type == "ENUM" and p.is_enum_flag))])
     return out
+
+
+def faces_of(o):
+    """Short number that changes with the faces of a mesh: what bumps into it meets the faces, not the points."""
+    if o.type != "MESH":
+        return 0
+    a = np.empty(len(o.data.loops), np.int32)
+    o.data.loops.foreach_get("vertex_index", a)
+    b = np.empty(len(o.data.polygons), np.int32)
+    o.data.polygons.foreach_get("loop_start", b)
+    return zlib.crc32(b.tobytes(), zlib.crc32(a.tobytes()))
 
 
 def recipe(main, scene, new=False):
@@ -127,9 +138,27 @@ def recipe(main, scene, new=False):
     for o in hitters(main, scene):
         m = owner(o)
         c = cache_of(m) if m else None
-        hit.append((o.name, c.get("stamp", "") if c else ""))
+        hit.append((o.name, c.get("stamp", "") if c else "") if m else (o.name, "", made_of(o, False), faces_of(o)))
     d["hit"] = hit
     return json.dumps(d, sort_keys=True)
+
+
+def adopt(main, scene):
+    """A bake from before the shape of what it bumps into was kept: when the file opens it gets the shape of now, so later edits count."""
+    c = cache_of(main)
+    if c is None or not c.get("recipe") or main.library:
+        return
+    try:
+        x, now = json.loads(c["recipe"]), json.loads(recipe(main, scene))
+        if x["hit"] != now["hit"] and _older(x["hit"], now["hit"]):
+            c["recipe"] = json.dumps(dict(x, hit=now["hit"]), sort_keys=True)
+    except Exception:                           # a damaged bake is shown as one, see state
+        pass
+
+
+def _older(x, y):
+    """The same things to bump into, but less was written down about them."""
+    return len(x) == len(y) and all(h == k[:len(h)] for h, k in zip(x, y)) and any(len(h) < len(k) for h, k in zip(x, y))
 
 
 def state(main, scene):
@@ -145,6 +174,10 @@ def _state(main, scene):
     if c is None or not c.get("recipe"):
         return "NONE", "Not baked yet"
     a, b = c["recipe"], recipe(main, scene)
+    if a != b:                                  # a bake from before the shape of what it bumps into was kept: that cannot be compared
+        x, y = json.loads(a), json.loads(b)
+        if _older(x["hit"], y["hit"]):
+            b = json.dumps(dict(y, hit=x["hit"]), sort_keys=True)
     if a != b and nodes.FREE:                   # baked before Blender 4.5: modifiers have other settings there, only the mesh can be compared
         a, b = (json.dumps(dict(x, split=[[n, [i for i in v if isinstance(i, int)]] for n, v in x.get("split", ())]), sort_keys=True) for x in (json.loads(a), json.loads(b)))
     if a != b:
